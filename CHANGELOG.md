@@ -4,6 +4,24 @@ All notable changes to the AIVory Monitor Python Agent will be documented in thi
 
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-23
+
+### Fixed
+- At most 100 reports wait. When more come, repeats of a waiting error go first, so a flood of one error hides no other error
+- The process no longer hangs after an uncaught exception. Variable capture has a limit of 1000 values, does not follow modules, classes or functions, and does not run properties
+- An uncaught exception reaches the backend: the agent waits up to 3 seconds at exit (`AIVORY_FLUSH_TIMEOUT`)
+- Errors during a lost connection wait in a queue, and a failed send does not lose them
+- The agent works after a fork (gunicorn, uwsgi)
+- Ctrl+C is not reported, and the agent keeps the signal handlers of the program
+
+### Added
+- Each log record of level ERROR or higher is reported (`capture_logs`, `ignore_loggers`, `AIVORY_CAPTURE_LOGS`)
+- Secrets are removed from messages, variables and context before they leave the process
+- `flush()`, and the causes of an exception in the context
+
+### Changed
+- The default depth for variable capture is 3, as documented
+
 ## [1.0.2] - 2026-02-27
 
 ### Fixed

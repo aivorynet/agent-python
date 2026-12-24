@@ -31,6 +31,9 @@ class AgentConfig:
     max_collection_size: int | None = None
     enable_breakpoints: bool | None = None
     debug: bool | None = None
+    capture_logs: bool | None = None
+    ignore_loggers: list[str] | None = None
+    flush_timeout: float | None = None
 
     # Generated fields
     hostname: str = field(default_factory=socket.gethostname)
@@ -47,7 +50,7 @@ class AgentConfig:
             os.environ.get('AIVORY_SAMPLING_RATE', '1.0')
         )
         self.max_capture_depth = self.max_capture_depth if self.max_capture_depth is not None else int(
-            os.environ.get('AIVORY_MAX_DEPTH', '10')
+            os.environ.get('AIVORY_MAX_DEPTH', '3')
         )
         self.max_string_length = self.max_string_length if self.max_string_length is not None else int(
             os.environ.get('AIVORY_MAX_STRING_LENGTH', '1000')
@@ -60,6 +63,13 @@ class AgentConfig:
         )
         self.debug = self.debug if self.debug is not None else (
             os.environ.get('AIVORY_DEBUG', 'false').lower() == 'true'
+        )
+
+        self.capture_logs = self.capture_logs if self.capture_logs is not None else (
+            os.environ.get('AIVORY_CAPTURE_LOGS', 'true').lower() == 'true'
+        )
+        self.flush_timeout = self.flush_timeout if self.flush_timeout is not None else float(
+            os.environ.get('AIVORY_FLUSH_TIMEOUT', '3.0')
         )
 
     def should_sample(self) -> bool:

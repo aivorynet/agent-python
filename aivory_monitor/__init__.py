@@ -23,11 +23,12 @@ from __future__ import annotations
 from .config import AgentConfig
 from .agent import AIVoryAgent
 
-__version__ = '1.0.4'
+__version__ = '1.1.0'
 __all__ = [
     'init',
     'shutdown',
     'capture_exception',
+    'flush',
     'set_context',
     'set_user',
     'is_initialized',
@@ -46,6 +47,8 @@ def init(
     max_collection_size: int | None = None,
     enable_breakpoints: bool | None = None,
     debug: bool | None = None,
+    capture_logs: bool | None = None,
+    ignore_loggers: list[str] | None = None,
 ) -> None:
     """
     Initialize the AIVory Monitor agent.
@@ -60,6 +63,8 @@ def init(
         max_collection_size: Maximum collection elements to capture (default: 100)
         enable_breakpoints: Enable breakpoint support via sys.settrace (default: False)
         debug: Enable debug logging (default: False)
+        capture_logs: Report each log record of level ERROR or higher (default: True)
+        ignore_loggers: Names of loggers that the agent does not report
     """
     global _agent
 
@@ -77,6 +82,8 @@ def init(
         max_collection_size=max_collection_size,
         enable_breakpoints=enable_breakpoints,
         debug=debug,
+        capture_logs=capture_logs,
+        ignore_loggers=ignore_loggers,
     )
 
     if not config.api_key:
@@ -118,6 +125,11 @@ def capture_exception(
         return
 
     _agent.capture_exception(exception, context)
+
+
+def flush(timeout: float | None = None) -> bool:
+    """Wait until each captured error is sent. Returns False when the time is over first."""
+    return _agent.flush(timeout) if _agent is not None else True
 
 
 def set_context(context: dict) -> None:

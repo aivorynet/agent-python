@@ -4,14 +4,37 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import FrameType
+from types import BuiltinFunctionType, FunctionType, MethodType, ModuleType
 from typing import Any, TYPE_CHECKING
+
+from ..scrub import HIDDEN, is_secret_name, scrub, scrub_text
 
 if TYPE_CHECKING:
     from ..config import AgentConfig
+
+
+def _text(exception: BaseException) -> str:
+    try:
+        return str(exception)[:5000]
+    except Exception:
+        return '<no message>'
+
+
+def _causes(exception: BaseException) -> dict[str, Any]:
+    """The errors that led to this one."""
+    causes: list[str] = []
+    seen = {id(exception)}
+    current = exception.__cause__ or (None if exception.__suppress_context__ else exception.__context__)
+    while current is not None and id(current) not in seen and len(causes) < 5:
+        seen.add(id(current))
+        causes.append(f'{type(current).__name__}: {scrub_text(_text(current)[:500])}')
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return {'causes': causes} if causes else {}
 
 
 @dataclass
@@ -99,11 +122,20 @@ class ExceptionCapture:
         }
 
 
+# The most values that one report may contain. Without this limit, a local variable that
+# reaches a module or a framework object makes the capture run for minutes.
+MAX_VALUES = 1000
+
+# Values that never help to find an error, and that lead to the whole program.
+OPAQUE = (ModuleType, FunctionType, BuiltinFunctionType, MethodType, type)
+
+
 class ExceptionCaptureBuilder:
     """Builds exception capture from Python exception."""
 
     def __init__(self, config: 'AgentConfig') -> None:
         self.config = config
+        self._budget = threading.local()
 
     def capture(
         self,
@@ -119,13 +151,14 @@ class ExceptionCaptureBuilder:
         return ExceptionCapture(
             id=str(uuid.uuid4()),
             exception_type=type(exception).__name__,
-            message=str(exception),
+            message=scrub_text(_text(exception)),
             fingerprint=fingerprint,
             stack_trace=stack_trace,
             local_variables=local_variables,
             context={
-                **self.config.get_custom_context(),
-                **(context or {}),
+                **scrub(self.config.get_custom_context()),
+                **scrub(context or {}),
+                **_causes(exception),
                 'user': self.config.get_user(),
             },
             captured_at=datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
@@ -161,10 +194,33 @@ class ExceptionCaptureBuilder:
 
             tb = tb.tb_next
 
-            if len(frames) >= 50:
-                break
+        # The error is at the end, so a deep recursion keeps the end.
+        return frames[-50:]
 
-        return frames
+    def capture_log(self, record: Any) -> ExceptionCapture:
+        """Capture a log record that has no exception."""
+        frame = StackFrameInfo(
+            method_name=record.funcName or '<module>',
+            file_name=record.filename,
+            file_path=record.pathname,
+            line_number=record.lineno,
+            source_available='site-packages' not in (record.pathname or ''),
+        )
+        message = scrub_text(record.getMessage()[:5000])
+        return ExceptionCapture(
+            id=str(uuid.uuid4()),
+            exception_type='LoggedError',
+            message=message,
+            fingerprint=hashlib.sha256(f'{record.name}:{record.funcName}:{record.msg}'.encode('utf-8', 'replace')).hexdigest()[:16],
+            stack_trace=[frame],
+            local_variables={},
+            context={
+                **scrub(self.config.get_custom_context()),
+                'origin': 'log', 'logger': record.name, 'level': record.levelname,
+                'user': self.config.get_user(),
+            },
+            captured_at=datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+        )
 
     def _get_class_name(self, frame: FrameType) -> str | None:
         """Try to extract class name from frame."""
@@ -181,9 +237,10 @@ class ExceptionCaptureBuilder:
     def _capture_local_variables(self, frame: FrameType) -> dict[str, CapturedVariable]:
         """Capture local variables from frame."""
         variables: dict[str, CapturedVariable] = {}
+        self._budget.left = MAX_VALUES
 
-        for name, value in frame.f_locals.items():
-            if name.startswith('_'):
+        for name, value in list(frame.f_locals.items()):
+            if name.startswith('_') or isinstance(value, OPAQUE):
                 continue
 
             try:
@@ -203,6 +260,16 @@ class ExceptionCaptureBuilder:
         depth: int,
     ) -> CapturedVariable | None:
         """Recursively capture a value."""
+        self._budget.left = getattr(self._budget, 'left', MAX_VALUES) - 1
+        if self._budget.left < 0:
+            return None
+
+        if is_secret_name(name) and value is not None:
+            return CapturedVariable(name=name, type=type(value).__name__, value=HIDDEN)
+
+        if isinstance(value, OPAQUE):
+            return CapturedVariable(name=name, type=type(value).__name__, value=f'<{getattr(value, "__name__", "?")}>')
+
         if depth > self.config.max_capture_depth:
             return CapturedVariable(
                 name=name,
@@ -231,7 +298,7 @@ class ExceptionCaptureBuilder:
 
         if isinstance(value, str):
             truncated = len(value) > self.config.max_string_length
-            display_value = value[:self.config.max_string_length] if truncated else value
+            display_value = scrub_text(value[:self.config.max_string_length])
             return CapturedVariable(
                 name=name,
                 type='str',
@@ -317,12 +384,19 @@ class ExceptionCaptureBuilder:
         # Objects
         try:
             children = {}
-            attrs = [a for a in dir(value) if not a.startswith('_')][:self.config.max_collection_size]
+            # Only stored values. A property can run a query or change the state of the program.
+            stored = dict(getattr(value, '__dict__', None) or {})
+            for cls in type(value).__mro__:
+                slots = cls.__dict__.get('__slots__', ())
+                for slot in (slots,) if isinstance(slots, str) else slots:
+                    if slot not in stored and slot not in ('__dict__', '__weakref__') and hasattr(value, slot):
+                        stored[slot] = getattr(value, slot)
+            attrs = [a for a in stored if not str(a).startswith('_')][:self.config.max_collection_size]
 
             for attr in attrs:
                 try:
-                    attr_value = getattr(value, attr)
-                    if callable(attr_value):
+                    attr_value = stored[attr]
+                    if isinstance(attr_value, OPAQUE):
                         continue
                     captured = self._capture_value(attr, attr_value, depth + 1)
                     if captured:

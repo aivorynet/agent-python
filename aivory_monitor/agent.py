@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import atexit
+import os
 import signal
-import sys
+import threading
 from typing import TYPE_CHECKING
 
 from .config import AgentConfig
@@ -45,8 +46,13 @@ class AIVoryAgent:
 
         # Register cleanup handlers
         atexit.register(self._cleanup)
-        self._prev_sigterm = signal.signal(signal.SIGTERM, self._signal_handler)
-        self._prev_sigint = signal.signal(signal.SIGINT, self._signal_handler)
+        # Ctrl+C ends the program in the normal way, so atexit covers it. SIGTERM does not.
+        # A program or a server with its own handler keeps it.
+        if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, self._signal_handler)
+        # A server that forks its workers (gunicorn, uwsgi) copies the agent without its threads.
+        if hasattr(os, 'register_at_fork'):
+            os.register_at_fork(after_in_child=self._after_fork)
 
         self._started = True
 
@@ -78,18 +84,22 @@ class AIVoryAgent:
             self._trace_manager.disable()
 
         self._exception_handler.uninstall()
+        self._connection.flush()
         self._connection.disconnect()
 
         if self.config.debug:
             print('[AIVory Monitor] Agent stopped')
 
     def _signal_handler(self, signum: int, frame: object) -> None:
-        """Handle shutdown signals."""
+        """Send what is left, then end with the normal effect of the signal."""
         self.stop()
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
 
-        # Chain to previous handler
-        prev = self._prev_sigterm if signum == signal.SIGTERM else self._prev_sigint
-        if callable(prev) and prev not in (signal.SIG_DFL, signal.SIG_IGN):
-            prev(signum, frame)
-        else:
-            sys.exit(0)
+    def flush(self, timeout: float | None = None) -> bool:
+        """Wait until each captured error is sent."""
+        return self._connection.flush(timeout)
+
+    def _after_fork(self) -> None:
+        if self._started:
+            self._connection.reset_after_fork()

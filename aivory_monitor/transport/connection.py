@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-import queue
+import os
 import threading
 import time
+from collections import Counter, deque
 from typing import TYPE_CHECKING, Any
 
 try:
@@ -20,6 +21,9 @@ if TYPE_CHECKING:
     from ..exceptions.capture import ExceptionCapture
 
 
+MAX_PENDING = 100
+
+
 class BackendConnection:
     """WebSocket connection to AIVory backend."""
 
@@ -30,13 +34,15 @@ class BackendConnection:
         self._authenticated = False
         self._reconnect_attempts = 0
         self._reconnect_delay = 1.0
-        self._message_queue = queue.Queue(maxsize=100)
+        # Errors that wait for the sender thread. The program never waits for the network.
+        self._pending: deque[tuple[Any, str]] = deque()    # (which error, message)
+        self._pending_changed = threading.Condition()
         self._send_thread = None
+        self._connection_thread = None
         self._receive_thread = None
         self._heartbeat_thread = None
         self._heartbeat_stop = threading.Event()
         self._shutdown = threading.Event()
-        self._ws_lock = threading.Lock()
         self._breakpoint_callback = None
 
     def connect(self) -> None:
@@ -46,12 +52,27 @@ class BackendConnection:
             return
         self._connected = False
         self._shutdown.clear()
-        self._send_thread = threading.Thread(target=self._connection_loop, daemon=True)
+        self._connection_thread = threading.Thread(target=self._connection_loop, daemon=True, name='aivory-connection')
+        self._connection_thread.start()
+        self._send_thread = threading.Thread(target=self._send_loop, daemon=True, name='aivory-sender')
         self._send_thread.start()
+
+    def flush(self, timeout: float | None = None) -> bool:
+        """Wait until the queue is empty. Returns False when the time is over first."""
+        timeout = self.config.flush_timeout if timeout is None else timeout
+        with self._pending_changed:
+            return self._pending_changed.wait_for(lambda: not self._pending or self._shutdown.is_set(), timeout) and not self._pending
+
+    def reset_after_fork(self) -> None:
+        """The threads of the parent do not exist here, and its socket must stay open for the parent."""
+        self.config.agent_id = f'{self.config.agent_id}-{os.getpid()}'
+        self.__init__(self.config)
+        self.connect()
 
     def disconnect(self) -> None:
         """Disconnect from the backend."""
         self._shutdown.set()
+        self._wake()
         self._heartbeat_stop.set()
         self._connected = False
         self._authenticated = False
@@ -87,46 +108,49 @@ class BackendConnection:
         """Check if connected and authenticated."""
         return self._connected and self._authenticated
 
-    def _enqueue(self, json_msg: str) -> None:
-        """Enqueue a message, dropping the oldest if full."""
-        try:
-            self._message_queue.put_nowait(json_msg)
-        except queue.Full:
-            try:
-                self._message_queue.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self._message_queue.put_nowait(json_msg)
-            except queue.Full:
-                pass
+    def _wake(self) -> None:
+        with self._pending_changed:
+            self._pending_changed.notify_all()
 
     def _send(self, msg_type: str, payload: dict[str, Any]) -> None:
-        """Queue a message for sending."""
-        message = {
+        """Queue a message. In a full queue a repeat goes first, so a flood of one error hides no other error."""
+        frame = (payload.get('stack_trace') or [{}])[-1]     # Python has the place of the error at the end
+        key = (msg_type, payload.get('exception_type'), frame.get('file_path'), frame.get('line_number'))
+        json_msg = json.dumps({
             'type': msg_type,
             'payload': payload,
             'timestamp': int(time.time() * 1000),
-        }
-        json_msg = json.dumps(message)
+        }, default=str)
+        with self._pending_changed:
+            if len(self._pending) >= MAX_PENDING:
+                seen = Counter(k for k, _ in self._pending)
+                if seen[key]:
+                    return
+                del self._pending[next((i for i, (k, _) in enumerate(self._pending) if seen[k] > 1), 0)]
+            self._pending.append((key, json_msg))
+            self._pending_changed.notify_all()
 
-        with self._ws_lock:
-            if self._connected and self._authenticated and self._ws:
-                try:
-                    self._ws.send(json_msg)
-                    # Flush any queued messages
-                    while True:
-                        try:
-                            queued = self._message_queue.get_nowait()
-                            self._ws.send(queued)
-                        except queue.Empty:
-                            break
-                except Exception as e:
-                    if self.config.debug:
-                        print(f'[AIVory Monitor] Failed to send message: {e}')
-                    self._enqueue(json_msg)
-            else:
-                self._enqueue(json_msg)
+    def _send_loop(self) -> None:
+        """Send the queue in order. A message leaves the queue only after it was sent."""
+        while not self._shutdown.is_set():
+            with self._pending_changed:
+                self._pending_changed.wait_for(lambda: self._shutdown.is_set() or (self._pending and self.is_connected()), 1.0)
+                if self._shutdown.is_set():
+                    return
+                if not self._pending or not self.is_connected():
+                    continue
+                item, ws = self._pending[0], self._ws
+            try:
+                ws.send(item[1])
+            except Exception as e:
+                if self.config.debug:
+                    print(f'[AIVory Monitor] Failed to send message: {e}')
+                self._authenticated = False     # the connection loop connects again
+                continue
+            with self._pending_changed:
+                if self._pending and self._pending[0] is item:
+                    self._pending.popleft()
+                self._pending_changed.notify_all()
 
     def _connection_loop(self) -> None:
         """Main connection loop running in background thread — retries indefinitely."""
@@ -136,6 +160,8 @@ class BackendConnection:
             except Exception as e:
                 if self.config.debug:
                     print(f'[AIVory Monitor] Connection error: {e}')
+            finally:
+                self._connected = self._authenticated = False
 
             if self._shutdown.is_set():
                 return
@@ -202,7 +228,7 @@ class BackendConnection:
             # FIX: Use recv(timeout=1.0) instead of socket.settimeout(1.0) + recv()
             # The socket.settimeout() approach causes the websockets recv_events
             # background thread to terminate the entire connection on timeout.
-            while not self._shutdown.is_set():
+            while not self._shutdown.is_set() and self._authenticated:
                 try:
                     message = self._ws.recv(timeout=1.0)
                     self._handle_message(message)
@@ -266,18 +292,7 @@ class BackendConnection:
         self._authenticated = True
         if self.config.debug:
             print('[AIVory Monitor] Agent registered')
-        # Flush queued messages under lock to prevent concurrent send races
-        with self._ws_lock:
-            while not self._message_queue.empty():
-                try:
-                    queued = self._message_queue.get_nowait()
-                    try:
-                        self._ws.send(queued)
-                    except Exception as e:
-                        if self.config.debug:
-                            print(f'[AIVory Monitor] Error sending queued message: {e}')
-                except queue.Empty:
-                    break
+        self._wake()
 
     def _handle_error(self, payload: dict[str, Any]) -> None:
         """Handle error from backend."""
@@ -287,6 +302,7 @@ class BackendConnection:
         if code in ('auth_error', 'invalid_api_key'):
             print('[AIVory Monitor] Authentication failed — stopping reconnection')
             self._shutdown.set()
+            self._wake()
 
     def _handle_set_breakpoint(self, payload: dict[str, Any]) -> None:
         """Handle set breakpoint command."""
